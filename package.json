@@ -1,6 +1,6 @@
 {
   "name": "@k-id/core-react",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Age assurance and parental consent for React apps, by k-ID.",
   "keywords": [

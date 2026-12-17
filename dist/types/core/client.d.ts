@@ -120,6 +120,10 @@ export interface ClientOptions {
     readIcon?: (iconUrl: string) => Promise<string>;
     /** Asks the platform for the player's age range. Without it, the age gate never asks. */
     platformAgeSignal?: (ageGates: number[]) => Promise<PlatformAgeSignal | null>;
+    /** The message a 403 carries: an app id or a web origin the key does not allow. Default: the origin's. */
+    forbidden?: 'unauthorizedOrigin' | 'unauthorizedApp';
+    /** The locale of the localization the player sees, which their emails and the pages they open follow. */
+    locale?: () => string | undefined;
 }
 /** How an event stream's request ended: its status, and the body when it was not a stream. */
 export type EventStreamResult = {

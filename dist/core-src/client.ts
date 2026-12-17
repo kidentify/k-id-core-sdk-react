@@ -92,6 +92,7 @@ type KidErrorMessages = {
   permissionNotChangeable: string
   unauthorizedKey: string
   unauthorizedOrigin: string
+  unauthorizedApp: string
   sessionNotFound: string
   challengeNotFound: string
   rateLimited: string
@@ -110,6 +111,7 @@ const DEFAULT_ERROR_MESSAGES: KidErrorMessages = {
   permissionNotChangeable: "That permission can't be changed here.",
   unauthorizedKey: 'Invalid or unrecognized publishable key.',
   unauthorizedOrigin: "This origin isn't allowed for your publishable key.",
+  unauthorizedApp: "This app isn't allowed to use your publishable key.",
   sessionNotFound: 'Session not found.',
   challengeNotFound: 'Challenge not found.',
   rateLimited: 'Too many requests. Please wait and try again.',
@@ -124,7 +126,11 @@ const INVALID_INPUT_SUBCASES: { test: RegExp; key: keyof KidErrorMessages }[] = 
   { test: /completed challenge/i, key: 'challengeResolved' },
 ]
 
-type MessageKeys = { notFound?: keyof KidErrorMessages; invalid?: keyof KidErrorMessages }
+type MessageKeys = {
+  notFound?: keyof KidErrorMessages
+  invalid?: keyof KidErrorMessages
+  forbidden?: 'unauthorizedOrigin' | 'unauthorizedApp'
+}
 
 function resolveErrorMessage(
   rawCode: string | undefined,
@@ -143,14 +149,15 @@ function resolveErrorMessage(
     case 'TOO_MANY_REQUESTS':
       return msgs.rateLimited
     case 'UNAUTHORIZED':
-      return status === 403 ? msgs.unauthorizedOrigin : msgs.unauthorizedKey
+      return status === 403 ? msgs[keys.forbidden ?? 'unauthorizedOrigin'] : msgs.unauthorizedKey
     case 'INTERNAL_ERROR':
       return msgs.serverError
     case 'NOT_FOUND':
       return msgs[keys.notFound ?? 'sessionNotFound']
   }
   if (status === 429) return msgs.rateLimited
-  if (status === 401 || status === 403) return status === 403 ? msgs.unauthorizedOrigin : msgs.unauthorizedKey
+  if (status === 401 || status === 403)
+    return status === 403 ? msgs[keys.forbidden ?? 'unauthorizedOrigin'] : msgs.unauthorizedKey
   if (status >= 500 || status === 0) return msgs.serverError
   const subcase = rawMessage ? INVALID_INPUT_SUBCASES.find((s) => s.test.test(rawMessage)) : undefined
   return msgs[subcase?.key ?? keys.invalid ?? 'invalidRequest']
@@ -223,6 +230,10 @@ export interface ClientOptions {
   readIcon?: (iconUrl: string) => Promise<string>
   /** Asks the platform for the player's age range. Without it, the age gate never asks. */
   platformAgeSignal?: (ageGates: number[]) => Promise<PlatformAgeSignal | null>
+  /** The message a 403 carries: an app id or a web origin the key does not allow. Default: the origin's. */
+  forbidden?: 'unauthorizedOrigin' | 'unauthorizedApp'
+  /** The locale of the localization the player sees, which their emails and the pages they open follow. */
+  locale?: () => string | undefined
 }
 
 /** How an event stream's request ended: its status, and the body when it was not a stream. */
@@ -310,7 +321,13 @@ export function createClient(options: ClientOptions = {}): Client {
     return new KidError(
       status,
       code,
-      resolveErrorMessage(data.error, data.errorMessage, status, keys, DEFAULT_ERROR_MESSAGES),
+      resolveErrorMessage(
+        data.error,
+        data.errorMessage,
+        status,
+        { forbidden: options.forbidden, ...keys },
+        DEFAULT_ERROR_MESSAGES,
+      ),
       data.error,
       code === 'rate_limited' ? retryAfterByBody.get(data) : undefined,
     )
@@ -523,7 +540,12 @@ export function createClient(options: ClientOptions = {}): Client {
     },
 
     async challengeSendEmail(challengeId, email) {
-      const body: Schemas['SendEmailRequest'] = { challengeId, ...(email ? { email } : {}) }
+      const locale = options.locale?.()
+      const body: Schemas['SendEmailRequest'] = {
+        challengeId,
+        ...(email ? { email } : {}),
+        ...(locale ? { locale } : {}),
+      }
       const { ok, status, data } = await post<{ error?: string; errorMessage?: string }>('/challenge/send-email', body)
       if (ok) return { ok: true }
       return {

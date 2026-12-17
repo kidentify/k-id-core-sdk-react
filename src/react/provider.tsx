@@ -52,6 +52,8 @@ export function KidCoreProvider({
 
   useEffect(() => injectStyles(), [])
 
+  const localeRef = useRef(locale)
+  localeRef.current = locale
   const clientRef = useRef<Client | null>(null)
   if (!clientRef.current)
     clientRef.current = createClient({
@@ -60,6 +62,7 @@ export function KidCoreProvider({
       deviceKeys: webCryptoKeyProvider,
       botCheck: scriptBotCheck,
       baseURI: pageBaseURI,
+      locale: () => localeRef.current,
     })
   const client = clientRef.current
   const sessionsRef = useRef<SessionStore | null>(null)

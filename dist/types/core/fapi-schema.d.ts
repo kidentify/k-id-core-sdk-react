@@ -359,8 +359,16 @@ export interface components {
             challengeId: string;
             /** @description The recipient. Omit to send to the challenge's existing approver (e.g. a guardian upgrade on a linked session). Required to verify age, which goes to the player's own email. */
             email?: string;
+            /** @description The locale to use for the email using IETF BCP 47. */
+            locale?: string;
         };
-        SendEmailResponse: Record<string, never>;
+        SendEmailResponse: {
+            /**
+             * Format: date-time
+             * @description When the link in the email stops working. Present for an age-assurance challenge. Every link from `/age-gate/check`, `/session/upgrade` and `/challenge/send-email` ends at the same time; if the previous expiry had passed, the email's link gets a new one.
+             */
+            urlExpiresAt?: string;
+        };
         InviteParentRequest: {
             /** Format: uuid */
             sessionId: string;

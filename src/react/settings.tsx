@@ -79,6 +79,7 @@ function VerifyAgeRow({ permission, disabled }: { permission: Permission; disabl
   const email = useRef('')
   const name = format(t.enabledLabel, { permission: usePermissionName(permission.name) })
   const mine = challenge.challengeKind === 'ageAssurance' && challenge.permissions.includes(permission.name)
+  const checkFailed = mine && challenge.status === 'fail' && !failedCode
 
   async function request(playerEmail?: string) {
     setStep('sending')
@@ -130,6 +131,10 @@ function VerifyAgeRow({ permission, disabled }: { permission: Permission; disabl
         {failedCode ? (
           <span role="alert" {...el('danger')}>
             {failedCode === 'invalid_request' ? strings.verifyAge.invalidEmail : strings.verifyAge.error}
+          </span>
+        ) : checkFailed ? (
+          <span role="alert" {...el('danger')}>
+            {t.ageCheckFailed}
           </span>
         ) : null}
       </span>
@@ -185,14 +190,21 @@ export function KidPermissionSettings() {
   const [asking, setAsking] = useState(false)
   const [askFailed, setAskFailed] = useState(false)
 
-  // Seed the editable set from a failed batch so a retry edits and submits the same list, never a subset.
+  const failed = challenge.status === 'error' || challenge.status === 'fail'
   useEffect(() => {
-    if (challenge.status === 'error' && challenge.challengeKind === 'parentalConsent')
+    if (failed && challenge.challengeKind === 'parentalConsent')
       setStaged((s) => (s.length > 0 ? s : challenge.permissions))
-  }, [challenge.status, challenge.challengeKind, challenge.permissions])
+  }, [failed, challenge.challengeKind, challenge.permissions])
   useEffect(() => {
     if (challenge.status !== 'error') setAskFailed(false)
-  }, [challenge.status])
+  }, [challenge.status, askFailed])
+  // A staged permission that turned on is unstaged, so switching it off later does not stage it again.
+  useEffect(() => {
+    setStaged((s) => {
+      const off = s.filter((name) => !permissions.some((p) => p.name === name && p.enabled))
+      return off.length === s.length ? s : off
+    })
+  }, [permissions, staged])
 
   if (error && !isLoaded)
     return (
@@ -203,6 +215,8 @@ export function KidPermissionSettings() {
   if (!isLoaded) return null
 
   const inFlight = challenge.status === 'sending' || challenge.status === 'pending'
+  const isOn = (name: PermissionName) => permissions.some((p) => p.name === name && p.enabled)
+  const toAsk = staged.filter((name) => !isOn(name))
   const isAdded = (name: PermissionName) => (inFlight ? challenge.permissions.includes(name) : staged.includes(name))
   const toggle = (name: PermissionName) =>
     setStaged((s) => (s.includes(name) ? s.filter((n) => n !== name) : [...s, name]))
@@ -211,8 +225,8 @@ export function KidPermissionSettings() {
 
   async function ask(e: React.FormEvent) {
     e.preventDefault()
-    if (staged.length === 0) return
-    const names = staged
+    if (toAsk.length === 0) return
+    const names = toAsk
     setStaged([])
     setAsking(true)
     const res = await upgrade(names, hasApproverEmail ? undefined : approverEmail)
@@ -225,7 +239,12 @@ export function KidPermissionSettings() {
   }
 
   const waiting = challenge.status === 'pending' && challenge.challengeKind !== 'ageAssurance'
-  const grownupFailed = askFailed || (challenge.status === 'error' && challenge.challengeKind === 'parentalConsent')
+  const grownupFailed =
+    (askFailed ||
+      (failed && challenge.challengeKind === 'parentalConsent') ||
+      (challenge.status === 'fail' && challenge.challengeKind === null)) &&
+    !challenge.permissions.every(isOn)
+  const declined = grownupFailed && challenge.status === 'fail'
   const ctaLabel = asking ? t.asking : waiting ? t.waiting : t.askGrownup
 
   return (
@@ -242,12 +261,12 @@ export function KidPermissionSettings() {
               onToggle={() => toggle(p.name)}
             />
           ) : p.verifiedAgeThreshold !== undefined && !p.enabled ? (
-            <VerifyAgeRow key={p.name} permission={p} disabled={inFlight || staged.length > 0} />
+            <VerifyAgeRow key={p.name} permission={p} disabled={inFlight || toAsk.length > 0} />
           ) : (
             <PlayerRow key={p.name} permission={p} />
           ),
         )}
-      {staged.length > 0 || asking || waiting ? (
+      {toAsk.length > 0 || asking || waiting ? (
         <form {...el('askForm')} onSubmit={(e) => void ask(e)}>
           {needsEmail ? (
             <>
@@ -274,11 +293,13 @@ export function KidPermissionSettings() {
       ) : null}
       {grownupFailed ? (
         <p role="alert" {...el('danger')}>
-          {hasApproverEmail
-            ? t.error
-            : failedCode === 'invalid_request'
-              ? strings.askAnAdult.invalidEmail
-              : strings.askAnAdult.error}
+          {declined
+            ? t.grownupDeclined
+            : hasApproverEmail
+              ? t.error
+              : failedCode === 'invalid_request'
+                ? strings.askAnAdult.invalidEmail
+                : strings.askAnAdult.error}
         </p>
       ) : null}
     </>

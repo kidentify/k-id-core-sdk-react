@@ -2,6 +2,8 @@
 
 The k-ID SDK for React apps. It adds an age gate with parental consent, adult age verification, and a settings menu where players manage their permissions, as drop-in components, composable pieces, or hooks for your own UI. The iOS and Android SDKs share its surface, names, and behavior.
 
+Set it up with the [React guide](https://docs.k-id.com/kai/react) on docs.k-id.com, and see the [Kai overview](https://docs.k-id.com/kai/overview) for how Kai works.
+
 ## Requirements
 
 React 18 or 19, with `react-dom`.
@@ -150,7 +152,7 @@ Hold each value in your own state and feed it as the matching `<KidSessionProvid
 - `useKidSession().verifyAge` -> `{ status, step, challengeId, rawChallengeStatus, expiresAt, error, start, submit }` - the headless form of `<KidSessionVerifyAge>`, sharing its flow. `start()` checks the session (a no-op until the gate passes; after a fail or error it starts over with a fresh check); `status` is `'pass'` once the session's `ageVerification.verifiedAge` meets the jurisdiction's civil age, `'fail'` when it does not, and `'error'` when k-ID cannot be reached. While `step` is `'email'`, collect the player's email and call `submit(email)`; while `status` is `'pending'`, call it again to re-send.
 - `useKidPermission()` -> `{ can(name), get(name) }` - the headless form of `<KidPermission>`. `get` returns the full `Permission` including `managedBy` (`PLAYER` | `GUARDIAN` | `PROHIBITED`), so you can explain a guardian-managed feature rather than just hide it.
 - `useKidChallenge()` -> `{ challengeId, status, expiresAt }` - the raw challenge status, for a custom waiting screen. `expiresAt` is only set when the challenge has a deadline, like Indonesia's 24-hour consent window, and is `null` otherwise. Once it passes, the flow moves to `fail`; remount the provider to ask again.
-- `useKidPermissionSettings()` -> `{ permissions, isLoaded, error, change, hasApproverEmail, upgrade, challenge, refresh }` (in `<KidSettingsProvider>`). Branch each `permissions[]` entry on `managedBy`: `PLAYER` -> `change(name, enabled)` (opt-in/opt-out), except a `PLAYER` entry with a `verifiedAgeThreshold` that is off: ask for it on its own with `upgrade([name])`, which turns it on when the player's verified age already covers it and otherwise returns `invalid_request` because an age check is needed; call it again with the player's own email (never the grownup's), `upgrade([name], playerEmail)`, and k-ID emails the player a link to verify their age; `GUARDIAN` -> collect a set and `upgrade(names)` (one request, emailed to the player's grownup); `PROHIBITED` -> hide it. One `upgrade()` can't mix permissions that have a `verifiedAgeThreshold` with ones that don't: k-ID rejects it with `invalid_request`. When `hasApproverEmail` is false, ask for the grownup's email and pass it as `upgrade(names, approverEmail)`; `<KidSettings>` does this for you. `challenge` (`{ status, permissions, challengeId, challengeKind }`) is the in-flight ask, for a custom waiting view; `challengeKind` is `'parentalConsent'` while it waits on the grownup and `'ageAssurance'` while it waits on the player's own age check, and `null` until known. `change` / `upgrade` return `{ ok, error? }` (see [Errors](#errors)).
+- `useKidPermissionSettings()` -> `{ permissions, isLoaded, error, change, hasApproverEmail, upgrade, challenge, refresh }` (in `<KidSettingsProvider>`). Branch each `permissions[]` entry on `managedBy`: `PLAYER` -> `change(name, enabled)` (opt-in/opt-out), except a `PLAYER` entry with a `verifiedAgeThreshold` that is off: ask for it on its own with `upgrade([name])`, which turns it on when the player's verified age already covers it and otherwise returns `invalid_request` because an age check is needed; call it again with the player's own email (never the grownup's), `upgrade([name], playerEmail)`, and k-ID emails the player a link to verify their age; `GUARDIAN` -> collect a set and `upgrade(names)` (one request, emailed to the player's grownup); `PROHIBITED` -> hide it. One `upgrade()` can't mix permissions that have a `verifiedAgeThreshold` with ones that don't: k-ID rejects it with `invalid_request`. When `hasApproverEmail` is false, ask for the grownup's email and pass it as `upgrade(names, approverEmail)`; `<KidSettings>` does this for you. `challenge` (`{ status, permissions, challengeId, challengeKind }`) is the in-flight ask, for a custom waiting view; `challengeKind` is `'parentalConsent'` while it waits on the grownup and `'ageAssurance'` while it waits on the player's own age check, and `null` until known. `challenge.status` is `'error'` when the request fails to send, and `'fail'` when the challenge fails, expires, or passes with requested permissions still off. `change` / `upgrade` return `{ ok, error? }` (see [Errors](#errors)).
 
 Two steps `<KidCollectAge>` / `<KidAskAnAdult>` handle for you in Tiers 1-2, you drive yourself here:
 
@@ -197,6 +199,8 @@ function Root() {
   )
 }
 ```
+
+The locale also sets the language of the emails k-ID sends to the player or a parent, and of the k-ID page their link opens.
 
 `getKidLocalization(navigator.language)` picks the locale for the player's language, falling back to English. `KID_LOCALES` lists the supported locales.
 

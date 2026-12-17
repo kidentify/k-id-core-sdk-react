@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- **Breaking:** `SettingsChallengeStatus` has a new `fail` value for a sent request that failed, expired, wasn't approved, or passed with an asked permission still off. `error` now only means the request couldn't be sent.
+- `<KidSettings>` shows why a request failed, such as "We could not verify your age.", in every locale and to screen readers.
+- Emails from k-ID, and the k-ID pages they link to, use the locale passed in `localization`.
+
 ## 1.0.0
 
 First public release.
