@@ -43,7 +43,12 @@ export function KidAgeGate({ children }: { children?: ReactNode }) {
     case 'running':
       return <Capture />
     case 'pending':
-      return <>{slots.pending ?? null}</>
+      return (
+        <>
+          <KidAskAnAdult />
+          {slots.pending ?? null}
+        </>
+      )
     case 'prohibited':
       return <>{slots.prohibited ?? null}</>
     case 'fail':

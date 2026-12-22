@@ -1,9 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { format, type KidErrorCode, type Permission, type PermissionName } from '@kid/core-sdk-js'
-import { useKidPermissionSettings, useKidStrings } from '@kid/core-sdk-js/react'
-import { ChallengeEmailForm } from './components'
+import {
+  format,
+  type KidErrorCode,
+  type Permission,
+  type PermissionName,
+  type SettingsChallengeState,
+} from '@kid/core-sdk-js'
+import {
+  useKidPermissionSettings,
+  useKidStrings,
+  useSettingsController,
+  useSettingsState,
+} from '@kid/core-sdk-js/react'
+import { ChallengeEmailForm, KidParentCode, OrDivider } from './components'
 import { useEl } from './styles'
+
+/** Whether the ask on screen is a grownup ask rather than a Verify age row's own age check: by its kind, or before the
+ * kind is known, by its permissions, which a grownup ask only has guardian-managed. */
+function isGrownupAsk(challenge: SettingsChallengeState, permissions: Permission[]): boolean {
+  if (challenge.challengeKind) return challenge.challengeKind === 'parentalConsent'
+  return (
+    challenge.permissions.length > 0 &&
+    challenge.permissions.every((name) => permissions.some((p) => p.name === name && p.managedBy === 'GUARDIAN'))
+  )
+}
 
 function usePermissionName(name: string): string {
   return useKidStrings().permissions[name]?.name ?? name
@@ -183,21 +204,28 @@ export function KidPermissionSettings() {
   const t = strings.settings
   const el = useEl()
   const { permissions, isLoaded, error, hasApproverEmail, upgrade, challenge } = useKidPermissionSettings()
+  const refreshParentCode = useSettingsController().refreshParentCode
   const [staged, setStaged] = useState<PermissionName[]>([])
   const [approverEmail, setApproverEmail] = useState('')
-  const [failedCode, setFailedCode] = useState<KidErrorCode | undefined>()
-  // The ask this form sent itself, so a Verify age row's request never shows here.
+  const codeEmail = useRef('')
+  // Once the ask is emailed, from here or anywhere else, the code's email form gives way to the waiting button alone.
+  // The ask's failure, like the rest of it, is the controller's: a result that returns late never lands here.
+  const { askEmailed, askError } = useSettingsState()
+  // The ask this form is sending, so its button shows it and takes no second press.
   const [asking, setAsking] = useState(false)
-  const [askFailed, setAskFailed] = useState(false)
+  // Set before the first await, so a second press in the same frame never sends a second email.
+  const askingNow = useRef(false)
+  const grownupAsk = isGrownupAsk(challenge, permissions)
 
   const failed = challenge.status === 'error' || challenge.status === 'fail'
+  // A failed ask's permissions are staged again so a retry sends the same list: a grownup ask whose own request failed,
+  // or one the challenge settled as fail. A resumed ask that failed before its kind was known is not staged.
+  const restage =
+    (challenge.status === 'error' && grownupAsk) ||
+    (challenge.status === 'fail' && challenge.challengeKind === 'parentalConsent')
   useEffect(() => {
-    if (failed && challenge.challengeKind === 'parentalConsent')
-      setStaged((s) => (s.length > 0 ? s : challenge.permissions))
-  }, [failed, challenge.challengeKind, challenge.permissions])
-  useEffect(() => {
-    if (challenge.status !== 'error') setAskFailed(false)
-  }, [challenge.status, askFailed])
+    if (restage) setStaged((s) => (s.length > 0 ? s : challenge.permissions))
+  }, [restage, challenge.permissions])
   // A staged permission that turned on is unstaged, so switching it off later does not stage it again.
   useEffect(() => {
     setStaged((s) => {
@@ -223,29 +251,30 @@ export function KidPermissionSettings() {
 
   const needsEmail = !hasApproverEmail && !inFlight
 
+  const waiting = challenge.status === 'pending' && challenge.challengeKind !== 'ageAssurance'
+  // A request whose email to the linked grownup failed keeps its code; the button retries that email.
+  const retryEmail = waiting && challenge.parentCode !== null && hasApproverEmail && !askEmailed
+
   async function ask(e: React.FormEvent) {
     e.preventDefault()
-    if (toAsk.length === 0) return
-    const names = toAsk
+    const names = retryEmail ? challenge.permissions : toAsk
+    if (names.length === 0 || askingNow.current) return
+    askingNow.current = true
     setStaged([])
     setAsking(true)
-    const res = await upgrade(names, hasApproverEmail ? undefined : approverEmail)
+    await upgrade(names, hasApproverEmail || !approverEmail ? undefined : approverEmail)
+    askingNow.current = false
     setAsking(false)
-    setFailedCode(res.ok ? undefined : res.error?.code)
-    if (!res.ok) {
-      setStaged(names)
-      setAskFailed(true)
-    }
   }
 
-  const waiting = challenge.status === 'pending' && challenge.challengeKind !== 'ageAssurance'
+  // A failed ask whose kind is still unknown is shown as the grownup's, as it most likely is. Once every permission it
+  // asked for is on, it is no longer a failure.
   const grownupFailed =
-    (askFailed ||
-      (failed && challenge.challengeKind === 'parentalConsent') ||
-      (challenge.status === 'fail' && challenge.challengeKind === null)) &&
+    (grownupAsk || (challenge.status === 'fail' && challenge.challengeKind === null)) &&
+    (failed || askError !== null) &&
     !challenge.permissions.every(isOn)
   const declined = grownupFailed && challenge.status === 'fail'
-  const ctaLabel = asking ? t.asking : waiting ? t.waiting : t.askGrownup
+  const ctaLabel = asking ? t.asking : waiting && !retryEmail ? t.waiting : t.askGrownup
 
   return (
     <>
@@ -282,14 +311,30 @@ export function KidPermissionSettings() {
                 placeholder={strings.askAnAdult.emailPlaceholder}
                 value={approverEmail}
                 onChange={(e) => setApproverEmail(e.target.value)}
-                required
               />
             </>
           ) : null}
-          <button {...el('button')} type="submit" disabled={inFlight || (needsEmail && !approverEmail)}>
+          <button {...el('button')} type="submit" disabled={(inFlight && !retryEmail) || asking}>
             {ctaLabel}
           </button>
         </form>
+      ) : null}
+      {waiting && challenge.parentCode ? (
+        // Keyed by request, so a code card's own refresh result never lands on a newer request's card.
+        <KidParentCode key={challenge.challengeId} parentCode={challenge.parentCode} refresh={refreshParentCode} />
+      ) : null}
+      {waiting && challenge.parentCode && !hasApproverEmail && !askEmailed ? (
+        <>
+          <OrDivider />
+          <ChallengeEmailForm
+            key={challenge.challengeId}
+            strings={strings.askAnAdult}
+            id="kid-settings-code-email"
+            name="askAnAdult"
+            setEmail={(value) => (codeEmail.current = value)}
+            submit={() => upgrade(challenge.permissions, codeEmail.current)}
+          />
+        </>
       ) : null}
       {grownupFailed ? (
         <p role="alert" {...el('danger')}>
@@ -297,7 +342,7 @@ export function KidPermissionSettings() {
             ? t.grownupDeclined
             : hasApproverEmail
               ? t.error
-              : failedCode === 'invalid_request'
+              : askError?.code === 'invalid_request'
                 ? strings.askAnAdult.invalidEmail
                 : strings.askAnAdult.error}
         </p>

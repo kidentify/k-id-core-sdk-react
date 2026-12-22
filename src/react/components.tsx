@@ -1,6 +1,14 @@
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
-import { format, type AgeSignal, type KidError, type KidStrings, type PermissionName } from '@kid/core-sdk-js'
+import {
+  format,
+  qrModules,
+  type AgeSignal,
+  type KidError,
+  type KidStrings,
+  type ParentCode,
+  type PermissionName,
+} from '@kid/core-sdk-js'
 import {
   collectSlots,
   useAgeGateController,
@@ -8,6 +16,7 @@ import {
   useKidJurisdictions,
   useKidPermission,
   useKidStrings,
+  useParentCodeExpired,
   useSessionVerifyAgeController,
 } from '@kid/core-sdk-js/react'
 import { useEl } from './styles'
@@ -215,16 +224,151 @@ function GateEmailForm({
 }) {
   const controller = useAgeGateController()
   const state = useAgeGateState()
-  if (state.step !== step || state.emailProvided) return null
+  // The code shows from the moment the challenge exists until the grownup answers, even after the email is sent.
+  const parentCode = step === 'parentalConsent' ? state.parentCode : null
+  const form =
+    state.step === step && !state.emailProvided ? (
+      <ChallengeEmailForm
+        strings={strings}
+        id={id}
+        name={name}
+        setEmail={controller.setEmail}
+        submit={controller.submit}
+        onSent={onSent}
+      />
+    ) : null
+  if (!parentCode) return form
   return (
-    <ChallengeEmailForm
-      strings={strings}
-      id={id}
-      name={name}
-      setEmail={controller.setEmail}
-      submit={controller.submit}
-      onSent={onSent}
-    />
+    <>
+      <KidParentCode parentCode={parentCode} refresh={controller.refreshParentCode} />
+      {form ? (
+        <>
+          <OrDivider />
+          {form}
+        </>
+      ) : null}
+    </>
+  )
+}
+
+const QR_QUIET_ZONE = 4
+
+function QrCode({ url, label }: { url: string; label: string }) {
+  const modules = qrModules(url)
+  const size = modules.length + QR_QUIET_ZONE * 2
+  let d = ''
+  modules.forEach((row, y) =>
+    row.forEach((dark, x) => {
+      if (dark) d += `M${x + QR_QUIET_ZONE} ${y + QR_QUIET_ZONE}h1v1h-1z`
+    }),
+  )
+  // Dark on light in every theme: scanners expect it.
+  return (
+    <svg
+      role="img"
+      aria-label={label}
+      viewBox={`0 0 ${size} ${size}`}
+      width={192}
+      height={192}
+      shapeRendering="crispEdges"
+      style={{ alignSelf: 'center' }}
+    >
+      <rect width={size} height={size} fill="#fff" />
+      <path d={d} fill="#000" />
+    </svg>
+  )
+}
+
+// Read by screen readers, not shown: the code's own label.
+const VISUALLY_HIDDEN: CSSProperties = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  overflow: 'hidden',
+  clip: 'rect(0 0 0 0)',
+  whiteSpace: 'nowrap',
+}
+
+const OR_LINE: CSSProperties = { flex: 1, height: 1, background: 'var(--kid-color-border)' }
+
+export function OrDivider() {
+  const t = useKidStrings().askAnAdult
+  const el = useEl()
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontFamily: 'var(--kid-font-family)' }}>
+      <span style={OR_LINE} />
+      <span {...el('muted')}>{t.or}</span>
+      <span style={OR_LINE} />
+    </div>
+  )
+}
+
+export function KidParentCode({ parentCode, refresh }: { parentCode: ParentCode; refresh: Submit }) {
+  const t = useKidStrings().askAnAdult
+  const el = useEl()
+  const expired = useParentCodeExpired(parentCode)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [focusCode, setFocusCode] = useState(false)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const codeRef = useRef<HTMLParagraphElement>(null)
+  // The expired view stays up until the refresh answers, so the button keeps its focus meanwhile.
+  const showExpired = expired || busy
+
+  useEffect(() => {
+    if (!focusCode || showExpired) return
+    setFocusCode(false)
+    codeRef.current?.focus()
+  }, [focusCode, showExpired])
+
+  async function getNewCode() {
+    if (busy) return
+    setBusy(true)
+    setFailed(false)
+    const res = await refresh().catch(() => ({ ok: false }))
+    // Focus follows to the new code only from the button; anywhere else the live region announces it.
+    if (res.ok && document.activeElement === buttonRef.current) setFocusCode(true)
+    setFailed(!res.ok)
+    setBusy(false)
+  }
+
+  return (
+    <div {...el('card', 'askAnAdult')}>
+      <p {...el('title')}>{t.codeTitle}</p>
+      {showExpired ? (
+        <>
+          <p {...el('muted')}>{t.codeExpiredDescription}</p>
+          <button
+            {...el('button')}
+            ref={buttonRef}
+            type="button"
+            aria-disabled={busy || undefined}
+            onClick={() => void getNewCode()}
+          >
+            {busy ? t.refreshingCode : t.refreshCode}
+          </button>
+          {failed ? (
+            <p role="alert" {...el('danger')}>
+              {t.refreshCodeError}
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <>
+          <p {...el('muted')}>{t.codeDescription}</p>
+          <QrCode url={parentCode.url} label={t.qrCodeScreenReaderLabel} />
+          <p {...el('muted')}>{format(t.codeWebsite, { website: parentCode.website })}</p>
+        </>
+      )}
+      <div aria-live="polite">
+        {showExpired ? null : (
+          <p {...el('parentCode')} ref={codeRef} tabIndex={-1}>
+            <span style={VISUALLY_HIDDEN}>{t.codeLabel}: </span>
+            <span translate="no">{parentCode.code}</span>
+          </p>
+        )}
+      </div>
+    </div>
   )
 }
 

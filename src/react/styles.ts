@@ -16,6 +16,7 @@ const STYLESHEET = `@layer kid{
 .kid-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .kid-askForm{display:flex;flex-direction:column;gap:12px}
 .kid-controlColumn{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.kid-parentCode{margin:0;text-align:center;font-size:32px;font-weight:500;letter-spacing:0.2em;color:var(--kid-color-primary)}
 .kid-pill{padding:4px 12px;border-radius:999px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .kid-pillAsk{border:1px solid var(--kid-color-border);background:transparent;color:var(--kid-color-text)}
 .kid-pillAdded{border:1px solid var(--kid-color-primary);background:var(--kid-color-primary);color:var(--kid-color-on-primary)}

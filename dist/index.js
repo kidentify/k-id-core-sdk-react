@@ -1,10 +1,10 @@
 'use client'
 import {
   en
-} from "./chunk-LTEQALUW.js";
+} from "./chunk-BR227KMA.js";
 
 // src/react/provider.tsx
-import { useEffect as useEffect3, useMemo as useMemo4, useRef as useRef3, useState } from "react";
+import { useEffect as useEffect4, useMemo as useMemo4, useRef as useRef3, useState as useState2 } from "react";
 
 // ../core-sdk-js/src/clientTrust.ts
 var webCrypto = {
@@ -539,6 +539,15 @@ function createClient(options = {}) {
         error: kidError(status, data, { notFound: "challengeNotFound", invalid: "challengeResolved" })
       };
     },
+    async challengeGenerateOtp(challengeId) {
+      const body = { challengeId };
+      const { ok, status, data } = await post("/challenge/generate-otp", body);
+      if (!ok) return { ok: false, error: kidError(status, data, { notFound: "challengeNotFound" }) };
+      return {
+        ok: true,
+        otp: { oneTimePassword: data.oneTimePassword, otpExpiresAt: data.otpExpiresAt, url: data.url }
+      };
+    },
     async challengeInviteParent(sessionId, parentEmail, playerName) {
       const body = { sessionId, parentEmail, ...playerName ? { playerName } : {} };
       const { ok, status, data } = await post(
@@ -716,6 +725,58 @@ function createChallengeWatch(options) {
   };
 }
 
+// ../core-sdk-js/src/core/parentCode.ts
+import { encode } from "uqr";
+function parentCodeOf(challenge) {
+  const { oneTimePassword: code, url } = challenge;
+  if (!code || !url) return null;
+  let website;
+  try {
+    website = new URL(url).host;
+  } catch {
+    return null;
+  }
+  return { code, url, website, expiresAt: challenge.otpExpiresAt ?? null };
+}
+function qrModules(url) {
+  return encode(url, { ecc: "M", border: 0 }).data;
+}
+
+// ../core-sdk-js/src/core/sessionStore.ts
+function createSessionOrder() {
+  const sent = /* @__PURE__ */ new Map();
+  const committed = /* @__PURE__ */ new Map();
+  return {
+    take(sessionId) {
+      const ticket = (sent.get(sessionId) ?? 0) + 1;
+      sent.set(sessionId, ticket);
+      return ticket;
+    },
+    admit(sessionId, ticket) {
+      if (ticket <= (committed.get(sessionId) ?? 0)) return false;
+      committed.set(sessionId, ticket);
+      return true;
+    }
+  };
+}
+function createSessionStore() {
+  const latest = /* @__PURE__ */ new Map();
+  const listeners = /* @__PURE__ */ new Set();
+  return {
+    publish(session) {
+      if (latest.get(session.sessionId) === session) return;
+      latest.set(session.sessionId, session);
+      for (const l of listeners) l(session);
+    },
+    current: (sessionId) => latest.get(sessionId) ?? null,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    order: createSessionOrder()
+  };
+}
+
 // ../core-sdk-js/src/core/verifyAge.ts
 var MIN_POLL_INTERVAL_MS = 3e4;
 var MAX_POLL_BACKOFF_MS = 3e5;
@@ -806,9 +867,13 @@ function createVerifyAgeController(options) {
     let verifiedAge;
     let civilAge;
     try {
+      const ticket = options.order?.take(sessionId);
       const read = await client.sessionGet(sessionId);
       if (id !== confirmation) return;
-      if (read.session) onSession?.(read.session);
+      if (read.session) {
+        if (ticket === void 0 || options.order?.admit(sessionId, ticket)) onSession?.(read.session);
+        else options.onDropped?.();
+      }
       verifiedAge = read.session?.ageVerification?.verifiedAge;
       civilAge = await options.civilAge();
       if (id !== confirmation) return;
@@ -1008,6 +1073,10 @@ function createAgeGateController(options) {
   let checkAttempts = 0;
   let warnedLock = false;
   let etag = null;
+  const order = options.sessions?.order ?? createSessionOrder();
+  let refreshing = null;
+  let repairing = false;
+  let repairAgain = false;
   let backoff = interval;
   let timer = null;
   const platformAgeSignal = options.platformAgeSignal ?? client.platformAgeSignal;
@@ -1036,6 +1105,7 @@ function createAgeGateController(options) {
     claimToken: null,
     rawChallengeStatus: initial.challengeId ? "pending" : null,
     expiresAt: null,
+    parentCode: null,
     requirements: null,
     emailProvided: initial.email !== void 0,
     error: null
@@ -1060,6 +1130,9 @@ function createAgeGateController(options) {
           etag = null;
           commit({ session });
         },
+        order,
+        // A dropped confirming read is repaired here, so the session it may have missed still reaches the gate.
+        onDropped: () => repair(sessionId),
         pollIntervalMs: options.pollIntervalMs,
         now: options.now,
         setTimer: options.setTimer,
@@ -1111,6 +1184,7 @@ function createAgeGateController(options) {
   function commit(patch) {
     const prev = state.session;
     const next = { ...state, ...patch };
+    if (next.status !== "running" && next.status !== "pending") next.parentCode = null;
     state = { ...next, step: computeStep(next) };
     syncVerifyAge();
     emit();
@@ -1142,9 +1216,12 @@ function createAgeGateController(options) {
     scheduleWithinDeadline(stream.start(state.challengeId) ? Infinity : delay);
   }
   function rearm() {
-    if (polling || timer !== null || stream.active || !state.challengeId || state.status !== "pending") return;
+    if (polling || timer !== null || stream.active || !state.challengeId || !watching()) return;
     backoff = interval;
     watch(0);
+  }
+  function watching() {
+    return state.status === "pending" || state.status === "running" && state.parentCode !== null;
   }
   function scheduleWithinDeadline(delay) {
     if (state.expiresAt) {
@@ -1214,9 +1291,10 @@ function createAgeGateController(options) {
         return;
       }
       if (res.status === "PASS") {
+        const minted = res.session ? admitRead(res.session.sessionId, order.take(res.session.sessionId), { session: res.session, etag: null }) : null;
         commit({
           status: "pass",
-          session: res.session ?? null,
+          session: minted,
           sessionId: res.session?.sessionId ?? null,
           challengeId: null,
           claimToken: res.claimToken ?? null
@@ -1230,8 +1308,10 @@ function createAgeGateController(options) {
           challengeId: res.challenge.challengeId,
           challengeKind: kind,
           rawChallengeStatus: "pending",
-          claimToken: res.claimToken ?? null
+          claimToken: res.claimToken ?? null,
+          parentCode: kind === "parentalConsent" ? parentCodeOf(res.challenge) : null
         });
+        if (state.parentCode) watch(interval);
         return;
       }
       fail(
@@ -1274,6 +1354,8 @@ function createAgeGateController(options) {
     }
     const res = await client.challengeSendEmail(challengeId, email).catch((e) => ({ ok: false, error: toKidError(e) }));
     if (res.ok) {
+      const live = state.challengeId === challengeId && (state.status === "running" || state.status === "pending");
+      if (!live) return { ok: true };
       backoff = interval;
       commit({ status: "pending", rawChallengeStatus: "pending" });
       watch(interval);
@@ -1281,6 +1363,29 @@ function createAgeGateController(options) {
     }
     console.error("[k-ID] could not send the challenge email", res.error);
     return { ok: false, error: res.error };
+  }
+  function refreshParentCode() {
+    const challengeId = state.challengeId;
+    if (!challengeId || !state.parentCode)
+      return Promise.resolve({ ok: false, error: localKidError("invalid_request") });
+    if (refreshing?.challengeId === challengeId) return refreshing.result;
+    const result = requestParentCode(challengeId).finally(() => {
+      if (refreshing?.result === result) refreshing = null;
+    });
+    refreshing = { challengeId, result };
+    return result;
+  }
+  async function requestParentCode(challengeId) {
+    const res = await client.challengeGenerateOtp(challengeId).catch((e) => ({ ok: false, error: toKidError(e) }));
+    if (!res.ok) {
+      console.error("[k-ID] could not get a new parent code", res.error);
+      return res;
+    }
+    const parentCode = parentCodeOf(res.otp);
+    if (parentCode && state.challengeId === challengeId && (state.status === "running" || state.status === "pending")) {
+      commit({ parentCode });
+    }
+    return { ok: true };
   }
   async function poll() {
     timer = null;
@@ -1296,6 +1401,8 @@ function createAgeGateController(options) {
     if (!challengeId) return;
     try {
       const status = await client.challengeGetStatus(challengeId);
+      const live = state.challengeId === challengeId && (state.status === "running" || state.status === "pending");
+      if (!live) return;
       backoff = interval;
       if (await handleStatus(status)) scheduleWithinDeadline(stream.active ? Infinity : interval);
     } catch (e) {
@@ -1313,9 +1420,9 @@ function createAgeGateController(options) {
       const sessionId = status.sessionId ?? state.sessionId ?? null;
       let session = state.session;
       if (sessionId) {
+        const ticket = order.take(sessionId);
         const read = await client.sessionGet(sessionId);
-        etag = read.etag;
-        session = read.session ?? session;
+        session = admitRead(sessionId, ticket, read) ?? session;
       }
       stopTimer();
       stream.stop();
@@ -1337,24 +1444,62 @@ function createAgeGateController(options) {
     commit({ rawChallengeStatus: raw, expiresAt: status.expiresAt ?? null });
     return true;
   }
-  async function refreshSession() {
-    const sessionId = state.sessionId;
-    if (!sessionId) return;
+  function admitRead(sessionId, ticket, read) {
+    if (!read.session) return null;
+    if (order.admit(sessionId, ticket)) {
+      etag = read.etag;
+      return read.session;
+    }
+    queueMicrotask(() => repair(sessionId));
+    return options.sessions?.current(sessionId) ?? (state.sessionId === sessionId ? state.session : null);
+  }
+  function repair(sessionId) {
+    if (repairing) {
+      repairAgain = true;
+      return;
+    }
+    repairing = true;
+    void (async () => {
+      try {
+        do {
+          repairAgain = false;
+          try {
+            await readSession(sessionId);
+          } catch (e) {
+            console.error("[k-ID] could not re-read the session", e);
+          }
+        } while (repairAgain);
+      } finally {
+        repairing = false;
+      }
+    })();
+  }
+  async function readSession(sessionId) {
+    const ticket = order.take(sessionId);
     const read = await client.sessionGet(sessionId, etag ?? void 0).catch((e) => {
       throw toKidError(e);
     });
-    if (read.notModified) return;
+    if (read.notModified || !read.session) return;
+    if (!order.admit(sessionId, ticket)) {
+      repair(sessionId);
+      return;
+    }
     etag = read.etag;
-    if (read.session) commit({ session: read.session });
+    if (state.sessionId === sessionId) commit({ session: read.session });
+  }
+  async function refreshSession() {
+    const sessionId = state.sessionId;
+    if (sessionId) await readSession(sessionId);
   }
   async function resume() {
     if (initial.sessionId) {
       try {
+        const ticket = order.take(initial.sessionId);
         const read = await client.sessionGet(initial.sessionId);
-        etag = read.etag;
-        if (read.session) {
-          commit({ status: "pass", rawChallengeStatus: "pass", session: read.session, sessionId: initial.sessionId });
-          fetchSessionRequirements(read.session);
+        const session = admitRead(initial.sessionId, ticket, read);
+        if (session) {
+          commit({ status: "pass", rawChallengeStatus: "pass", session, sessionId: initial.sessionId });
+          fetchSessionRequirements(session);
           return;
         }
         fail("error", "resumed session not found");
@@ -1428,7 +1573,8 @@ function createAgeGateController(options) {
       emit();
     },
     submit,
-    refreshSession,
+    refreshParentCode,
+    refreshSession: () => refreshSession(),
     declarationFailed(error) {
       commit({ status: "error", error: toKidError(error) });
     },
@@ -1465,6 +1611,8 @@ function createAskWatcher(options) {
   const rereads = /* @__PURE__ */ new Map();
   const streamed = /* @__PURE__ */ new Map();
   const fallbackDelays = /* @__PURE__ */ new Map();
+  const generations = /* @__PURE__ */ new Map();
+  const refreshing = /* @__PURE__ */ new Map();
   const listeners = /* @__PURE__ */ new Set();
   function emit() {
     for (const l of listeners) l();
@@ -1517,11 +1665,19 @@ function createAskWatcher(options) {
   async function reread(sessionId) {
     const attached = rereads.get(sessionId);
     if (attached) return attached();
+    const store = options.sessions;
     try {
-      const read = await client.sessionGet(sessionId);
-      if (!read.session) return "gone";
-      options.sessions?.publish(read.session);
-      return read.session;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const ticket = store?.order.take(sessionId) ?? 0;
+        const read = await client.sessionGet(sessionId);
+        if (!read.session) return "gone";
+        if (!store) return read.session;
+        if (store.order.admit(sessionId, ticket)) {
+          store.publish(read.session);
+          return read.session;
+        }
+      }
+      return store?.current(sessionId) ?? null;
     } catch (e) {
       console.error("[k-ID] could not load the session", e);
       return null;
@@ -1601,14 +1757,54 @@ function createAskWatcher(options) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    watch(sessionId, challengeId, permissions, delay, challengeKind = null) {
-      asks.set(sessionId, { status: "pending", challengeId, permissions, challengeKind });
+    watch(sessionId, challengeId, permissions, delay, challengeKind = null, parentCode = null, emailed = true) {
+      asks.set(sessionId, {
+        status: "pending",
+        challengeId,
+        permissions,
+        challengeKind,
+        parentCode,
+        emailed,
+        sendError: null
+      });
       const p = pollingFor(sessionId);
       p.backoff = interval;
       p.granted = false;
       stopTimer(p);
       emit();
       watchAsk(sessionId, delay ?? interval);
+    },
+    begin(sessionId) {
+      const generation = (generations.get(sessionId) ?? 0) + 1;
+      generations.set(sessionId, generation);
+      emit();
+      return generation;
+    },
+    owns: (sessionId, generation) => generations.get(sessionId) === generation,
+    refreshParentCode(sessionId, challengeId) {
+      const running = refreshing.get(challengeId);
+      if (running) return running;
+      const refresh = (async () => {
+        const res = await client.challengeGenerateOtp(challengeId).catch((e) => ({ ok: false, error: toKidError(e) }));
+        if (!res.ok) {
+          console.error("[k-ID] could not get a new parent code", res.error);
+          return res;
+        }
+        const parentCode = parentCodeOf(res.otp);
+        if (parentCode && asks.get(sessionId)?.challengeId === challengeId) update(sessionId, { parentCode });
+        return { ok: true };
+      })().finally(() => refreshing.delete(challengeId));
+      refreshing.set(challengeId, refresh);
+      return refresh;
+    },
+    setSendError(sessionId, challengeId, sendError) {
+      if (asks.get(sessionId)?.challengeId === challengeId) update(sessionId, { sendError });
+    },
+    markEmailed(sessionId, challengeId) {
+      const ask = asks.get(sessionId);
+      if (ask?.challengeId !== challengeId || ask.status !== "pending") return false;
+      update(sessionId, { emailed: true, sendError: null });
+      return true;
     },
     clear(sessionId) {
       const p = polling.get(sessionId);
@@ -1644,6 +1840,11 @@ function createAskWatcher(options) {
 
 // ../core-sdk-js/src/core/settings.ts
 var PLAYER_EMAIL_NEEDED = "The player's email is needed to verify their age.";
+var GROWNUP_EMAIL_NEEDED = "The grownup's email is needed to send the request.";
+var NO_PARENT_CODE = "There is no code to replace.";
+function samePermissions(a, b) {
+  return a.length === b.length && a.every((name) => b.includes(name));
+}
 function createSettingsController(options) {
   const { client, initial, onChallenge } = options;
   const asks = options.asks ?? createAskWatcher({
@@ -1658,28 +1859,40 @@ function createSettingsController(options) {
   let started = false;
   let resumed = false;
   let etag = null;
+  const order = options.sessions?.order ?? createSessionOrder();
+  let rereading = false;
+  let rereadAgain = false;
   let unsubscribeSessions = null;
   let unsubscribeAsks = null;
   let detachAsks = null;
-  let local = initial.challengeId ? { status: "pending", permissions: [], challengeId: initial.challengeId, challengeKind: null } : null;
+  let local = initial.challengeId ? { status: "pending", permissions: [], challengeId: initial.challengeId, challengeKind: null, parentCode: null } : null;
+  let localGeneration = null;
+  let localError = null;
   let state = {
     session: null,
     isLoaded: false,
     error: null,
-    challenge: challengeState()
+    challenge: challengeState(),
+    askEmailed: askEmailed(),
+    askError: askError()
   };
+  function shownLocal() {
+    return local && (localGeneration === null || asks.owns(initial.sessionId, localGeneration)) ? local : null;
+  }
   function challengeState() {
-    if (local) return local;
+    const shown = shownLocal();
+    if (shown) return shown;
     const ask = asks.get(initial.sessionId);
     if (ask) {
       return {
         status: ask.status,
         permissions: ask.permissions,
         challengeId: ask.challengeId,
-        challengeKind: ask.challengeKind
+        challengeKind: ask.challengeKind,
+        parentCode: ask.status === "pending" ? ask.parentCode : null
       };
     }
-    return { status: "idle", permissions: [], challengeId: null, challengeKind: null };
+    return { status: "idle", permissions: [], challengeId: null, challengeKind: null, parentCode: null };
   }
   const listeners = /* @__PURE__ */ new Set();
   function emit() {
@@ -1698,7 +1911,9 @@ function createSettingsController(options) {
     const satisfied = (names) => names.length > 0 && names.every((name) => on.has(name));
     if (local?.status === "error" && satisfied(local.permissions)) {
       local = null;
-      state = { ...state, challenge: challengeState() };
+      localGeneration = null;
+      localError = null;
+      state = { ...state, challenge: challengeState(), askEmailed: askEmailed(), askError: askError() };
     }
     const ask = asks.get(initial.sessionId);
     if (ask?.status === "fail" && satisfied(ask.permissions)) asks.clear(initial.sessionId);
@@ -1712,14 +1927,51 @@ function createSettingsController(options) {
     const cached = state.session ? options.sessions?.current(initial.sessionId) : null;
     if (cached) adoptSession(cached);
   }
-  function syncChallenge() {
-    commit({ challenge: challengeState() });
+  function askEmailed() {
+    const ask = shownLocal() ? null : asks.get(initial.sessionId);
+    return ask?.status === "pending" && ask.emailed;
   }
-  function setLocal(next) {
+  function askError() {
+    const shown = shownLocal();
+    if (shown) return shown.status === "error" ? localError : null;
+    const ask = asks.get(initial.sessionId);
+    return ask?.status === "pending" ? ask.sendError : null;
+  }
+  function syncChallenge() {
+    commit({ challenge: challengeState(), askEmailed: askEmailed(), askError: askError() });
+  }
+  function setLocal(generation, next, error = null) {
     local = next;
+    localGeneration = generation;
+    localError = error;
     syncChallenge();
   }
+  function commitSession(ticket, session, nextEtag) {
+    if (!order.admit(initial.sessionId, ticket)) {
+      void readAgain();
+      return false;
+    }
+    etag = nextEtag;
+    commit({ session, isLoaded: true, error: null });
+    return true;
+  }
+  async function readAgain() {
+    if (rereading) {
+      rereadAgain = true;
+      return;
+    }
+    rereading = true;
+    try {
+      do {
+        rereadAgain = false;
+        await loadSession();
+      } while (rereadAgain);
+    } finally {
+      rereading = false;
+    }
+  }
   async function loadSession() {
+    const ticket = order.take(initial.sessionId);
     try {
       const read = await client.sessionGet(initial.sessionId, etag ?? void 0);
       if (read.notModified) return state.session;
@@ -1727,9 +1979,7 @@ function createSettingsController(options) {
         commit({ error: read.notFound ?? toKidError(void 0) });
         return "gone";
       }
-      etag = read.etag;
-      commit({ session: read.session, isLoaded: true, error: null });
-      return read.session;
+      return commitSession(ticket, read.session, read.etag) ? read.session : state.session;
     } catch (e) {
       console.error("[k-ID] could not load the session", e);
       commit({ error: toKidError(e) });
@@ -1757,46 +2007,95 @@ function createSettingsController(options) {
           asks.watch(initial.sessionId, initial.challengeId, [], 0);
         }
         local = null;
+        localGeneration = null;
       }
       syncChallenge();
     },
     async change(name, enabled) {
+      const ticket = order.take(initial.sessionId);
       const res = await client.sessionChange(initial.sessionId, name, enabled);
       if (!res.ok) return { ok: false, error: res.error };
-      etag = null;
-      commit({ session: res.session, isLoaded: true, error: null });
+      commitSession(ticket, res.session, null);
       return { ok: true };
     },
     async upgrade(names, approverEmail) {
-      asks.clear(initial.sessionId);
-      setLocal({ status: "sending", permissions: names, challengeId: null, challengeKind: null });
+      const sessionId = initial.sessionId;
+      const generation = asks.begin(sessionId);
+      const owns = () => asks.owns(sessionId, generation);
+      const shown = asks.get(sessionId);
+      const emailTo = approverEmail || state.session?.hasApproverEmail !== false;
+      if (emailTo && shown?.status === "pending" && !shown.emailed && samePermissions(shown.permissions, names)) {
+        asks.setSendError(sessionId, shown.challengeId, null);
+        const sent = await client.challengeSendEmail(shown.challengeId, approverEmail || void 0).catch((e) => ({ ok: false, error: toKidError(e) }));
+        if (!sent.ok) {
+          console.error("[k-ID] could not send the challenge email", sent.error);
+          if (owns() && !approverEmail) asks.setSendError(sessionId, shown.challengeId, sent.error);
+          return { ok: false, error: sent.error };
+        }
+        if (owns() && asks.markEmailed(sessionId, shown.challengeId)) onChallenge?.(shown.challengeId);
+        return { ok: true };
+      }
+      asks.clear(sessionId);
+      setLocal(generation, {
+        status: "sending",
+        permissions: names,
+        challengeId: null,
+        challengeKind: null,
+        parentCode: null
+      });
       let challengeKind = null;
+      const fail = (challengeId, error) => {
+        if (owns())
+          setLocal(
+            generation,
+            { status: "error", permissions: names, challengeId, challengeKind, parentCode: null },
+            error
+          );
+        return { ok: false, error };
+      };
+      const watch = (challengeId, parentCode, emailed, sendError) => {
+        if (!owns()) return;
+        local = null;
+        asks.watch(sessionId, challengeId, names, void 0, challengeKind, parentCode, emailed);
+        if (sendError) asks.setSendError(sessionId, challengeId, sendError);
+      };
       try {
-        const { challenge } = await client.sessionUpgrade(initial.sessionId, names);
+        const { challenge } = await client.sessionUpgrade(sessionId, names);
         if (!challenge) {
           await loadSession();
-          setLocal(null);
+          if (owns()) setLocal(generation, null);
           return { ok: true };
         }
         challengeKind = settingsChallengeKindOf(challenge.type);
         if (challengeKind === "ageAssurance" && !approverEmail) {
-          setLocal({ status: "error", permissions: names, challengeId: null, challengeKind });
-          return { ok: false, error: new KidError(0, "invalid_request", PLAYER_EMAIL_NEEDED, void 0) };
+          return fail(null, new KidError(0, "invalid_request", PLAYER_EMAIL_NEEDED, void 0));
+        }
+        const parentCode = challengeKind === "parentalConsent" ? parentCodeOf(challenge) : null;
+        if (!approverEmail && state.session?.hasApproverEmail === false) {
+          if (!parentCode) return fail(null, new KidError(0, "invalid_request", GROWNUP_EMAIL_NEEDED, void 0));
+          watch(challenge.challengeId, parentCode, false, null);
+          return { ok: true };
         }
         const sent = await client.challengeSendEmail(challenge.challengeId, approverEmail);
         if (!sent.ok) {
-          setLocal({ status: "error", permissions: names, challengeId: challenge.challengeId, challengeKind });
+          if (parentCode) watch(challenge.challengeId, parentCode, false, sent.error);
+          else fail(challenge.challengeId, sent.error);
           return { ok: false, error: sent.error };
         }
-        onChallenge?.(challenge.challengeId);
-        local = null;
-        asks.watch(initial.sessionId, challenge.challengeId, names, void 0, challengeKind);
+        if (owns()) onChallenge?.(challenge.challengeId);
+        watch(challenge.challengeId, parentCode, true, null);
         return { ok: true };
       } catch (e) {
         console.error("[k-ID] could not start the settings challenge", e);
-        setLocal({ status: "error", permissions: names, challengeId: null, challengeKind });
-        return { ok: false, error: toKidError(e) };
+        return fail(null, toKidError(e));
       }
+    },
+    refreshParentCode() {
+      const ask = asks.get(initial.sessionId);
+      if (!ask?.parentCode || ask.status !== "pending") {
+        return Promise.resolve({ ok: false, error: new KidError(0, "invalid_request", NO_PARENT_CODE, void 0) });
+      }
+      return asks.refreshParentCode(initial.sessionId, ask.challengeId);
     },
     async refresh() {
       await loadSession();
@@ -1810,24 +2109,6 @@ function createSettingsController(options) {
       unsubscribeSessions?.();
       unsubscribeSessions = null;
       started = false;
-    }
-  };
-}
-
-// ../core-sdk-js/src/core/sessionStore.ts
-function createSessionStore() {
-  const latest = /* @__PURE__ */ new Map();
-  const listeners = /* @__PURE__ */ new Set();
-  return {
-    publish(session) {
-      if (latest.get(session.sessionId) === session) return;
-      latest.set(session.sessionId, session);
-      for (const l of listeners) l(session);
-    },
-    current: (sessionId) => latest.get(sessionId) ?? null,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
     }
   };
 }
@@ -2384,7 +2665,9 @@ function useKidAgeGate() {
     sessionId: state.sessionId,
     error: state.error,
     requirements: state.requirements,
-    submit: controller.submit
+    submit: controller.submit,
+    parentCode: state.parentCode,
+    refreshParentCode: controller.refreshParentCode
   };
 }
 var BEFORE_SESSION = {
@@ -2450,6 +2733,7 @@ function useKidPermissionSettings() {
     hasApproverEmail: state.session?.hasApproverEmail !== false,
     upgrade: controller.upgrade,
     challenge: state.challenge,
+    refreshParentCode: controller.refreshParentCode,
     refresh: controller.refresh
   };
 }
@@ -2460,6 +2744,22 @@ function useKidChallenge() {
     status: state.rawChallengeStatus,
     expiresAt: state.expiresAt
   };
+}
+
+// ../core-sdk-js/src/react/parentCode.ts
+import { useEffect, useState } from "react";
+var MAX_TIMEOUT_MS = 2 ** 31 - 1;
+function useParentCodeExpired(parentCode) {
+  const expiresAt = parentCode?.expiresAt ? Date.parse(parentCode.expiresAt) : Number.NaN;
+  const [expired, setExpired] = useState(() => Date.now() >= expiresAt);
+  useEffect(() => {
+    const remaining = expiresAt - Date.now();
+    setExpired(remaining <= 0);
+    if (!(remaining > 0)) return;
+    const timer = setTimeout(() => setExpired(true), Math.min(remaining, MAX_TIMEOUT_MS));
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
+  return expired;
 }
 
 // ../core-sdk-js/src/react/slots.ts
@@ -2476,7 +2776,7 @@ function collectSlots(children, types) {
 }
 
 // ../core-sdk-js/src/react/sessionProvider.tsx
-import { useEffect, useMemo as useMemo2, useRef, useSyncExternalStore as useSyncExternalStore3 } from "react";
+import { useEffect as useEffect2, useMemo as useMemo2, useRef, useSyncExternalStore as useSyncExternalStore3 } from "react";
 import { jsx } from "react/jsx-runtime";
 function KidSessionProvider({
   jurisdiction,
@@ -2499,7 +2799,7 @@ function KidSessionProvider({
     });
   }
   const controller = controllerRef.current;
-  useEffect(() => {
+  useEffect2(() => {
     if (declarationStatus === "error") {
       controller.declarationFailed(declarationError);
       return;
@@ -2509,7 +2809,7 @@ function KidSessionProvider({
     return () => controller.destroy();
   }, [controller, declarationStatus, declarationError]);
   const ageKey = JSON.stringify(age ?? null);
-  useEffect(() => {
+  useEffect2(() => {
     controller.configure({ jurisdiction, age, email });
   }, [controller, jurisdiction, ageKey, email]);
   const outChallengeId = useSyncExternalStore3(
@@ -2523,14 +2823,14 @@ function KidSessionProvider({
     () => controller.getState().sessionId
   );
   const firedChallenge = useRef(null);
-  useEffect(() => {
+  useEffect2(() => {
     if (outChallengeId && outChallengeId !== firedChallenge.current) {
       firedChallenge.current = outChallengeId;
       onChallenge?.(outChallengeId);
     }
   }, [outChallengeId, onChallenge]);
   const firedSession = useRef(null);
-  useEffect(() => {
+  useEffect2(() => {
     if (outSessionId && outSessionId !== firedSession.current) {
       firedSession.current = outSessionId;
       onSession?.(outSessionId);
@@ -2542,7 +2842,7 @@ function KidSessionProvider({
     () => controller.getState().claimToken
   );
   const firedClaim = useRef(null);
-  useEffect(() => {
+  useEffect2(() => {
     if (outClaimToken && outClaimToken !== firedClaim.current) {
       firedClaim.current = outClaimToken;
       onClaim?.(outClaimToken);
@@ -2553,7 +2853,7 @@ function KidSessionProvider({
 }
 
 // ../core-sdk-js/src/react/settingsProvider.tsx
-import { useEffect as useEffect2, useMemo as useMemo3, useRef as useRef2 } from "react";
+import { useEffect as useEffect3, useMemo as useMemo3, useRef as useRef2 } from "react";
 import { jsx as jsx2 } from "react/jsx-runtime";
 function KidSettingsProvider({ sessionId, challengeId, onChallenge, children }) {
   const { client, sessions, asks } = useKidCoreContext();
@@ -2570,7 +2870,7 @@ function KidSettingsProvider({ sessionId, challengeId, onChallenge, children }) 
     });
   }
   const controller = controllerRef.current;
-  useEffect2(() => {
+  useEffect3(() => {
     controller.start();
     return () => controller.destroy();
   }, [controller]);
@@ -2590,6 +2890,7 @@ var STYLESHEET = `@layer kid{
 .kid-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .kid-askForm{display:flex;flex-direction:column;gap:12px}
 .kid-controlColumn{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.kid-parentCode{margin:0;text-align:center;font-size:32px;font-weight:500;letter-spacing:0.2em;color:var(--kid-color-primary)}
 .kid-pill{padding:4px 12px;border-radius:999px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .kid-pillAsk{border:1px solid var(--kid-color-border);background:transparent;color:var(--kid-color-text)}
 .kid-pillAdded{border:1px solid var(--kid-color-primary);background:var(--kid-color-primary);color:var(--kid-color-on-primary)}
@@ -2669,7 +2970,7 @@ function KidCoreProvider({
   const strings = useMemo4(() => mergeStrings(localization), [localization]);
   const locale = localization?.locale;
   const dir = textDirection(locale);
-  useEffect3(() => injectStyles(), []);
+  useEffect4(() => injectStyles(), []);
   const localeRef = useRef3(locale);
   localeRef.current = locale;
   const clientRef = useRef3(null);
@@ -2689,15 +2990,15 @@ function KidCoreProvider({
   const asksRef = useRef3(null);
   if (!asksRef.current) asksRef.current = createAskWatcher({ client, sessions });
   const asks = asksRef.current;
-  useEffect3(() => {
+  useEffect4(() => {
     asks.start();
     return () => asks.stop();
   }, [asks]);
   const declared = isLiveKey(publishableKey) ? void 0 : declare;
-  const [declarationStatus, setDeclarationStatus] = useState(declared ? "pending" : "ready");
-  const [declarationError, setDeclarationError] = useState();
+  const [declarationStatus, setDeclarationStatus] = useState2(declared ? "pending" : "ready");
+  const [declarationError, setDeclarationError] = useState2();
   const started = useRef3(false);
-  useEffect3(() => {
+  useEffect4(() => {
     if (!declared || started.current) return;
     started.current = true;
     void (async () => {
@@ -2726,7 +3027,7 @@ function KidCoreProvider({
 }
 
 // src/react/components.tsx
-import { useEffect as useEffect4, useState as useState2, useSyncExternalStore as useSyncExternalStore4 } from "react";
+import { useEffect as useEffect5, useRef as useRef4, useState as useState3, useSyncExternalStore as useSyncExternalStore4 } from "react";
 import { Fragment, jsx as jsx4, jsxs } from "react/jsx-runtime";
 var DEFAULT_AGE_METHOD_PREFERENCE = ["age-slider", "date-of-birth"];
 function isWebAgeMethod(method) {
@@ -2738,7 +3039,7 @@ function KidSelectJurisdiction({ onSelect } = {}) {
   const t = useKidStrings().jurisdiction;
   const jurisdictions = useKidJurisdictions();
   const el = useEl();
-  const [code, setCode] = useState2("");
+  const [code, setCode] = useState3("");
   if (state.step !== "jurisdiction") return null;
   function submit(e) {
     e.preventDefault();
@@ -2764,8 +3065,8 @@ function KidCollectAge({
   const state = useAgeGateState();
   const t = useKidStrings().age;
   const el = useEl();
-  const [dob, setDob] = useState2("");
-  const [age, setAge] = useState2();
+  const [dob, setDob] = useState3("");
+  const [age, setAge] = useState3();
   if (state.step !== "age") return null;
   const approved = state.requirements?.approvedAgeCollectionMethods?.filter(isWebAgeMethod);
   if (!approved) return null;
@@ -2822,9 +3123,9 @@ function ChallengeEmailForm({
   onSent
 }) {
   const el = useEl();
-  const [email, setEmail] = useState2("");
-  const [busy, setBusy] = useState2(false);
-  const [error, setError] = useState2(null);
+  const [email, setEmail] = useState3("");
+  const [busy, setBusy] = useState3(false);
+  const [error, setError] = useState3(null);
   async function submit(e) {
     e.preventDefault();
     setBusy(true);
@@ -2869,8 +3170,8 @@ function GateEmailForm({
 }) {
   const controller = useAgeGateController();
   const state = useAgeGateState();
-  if (state.step !== step || state.emailProvided) return null;
-  return /* @__PURE__ */ jsx4(
+  const parentCode = step === "parentalConsent" ? state.parentCode : null;
+  const form = state.step === step && !state.emailProvided ? /* @__PURE__ */ jsx4(
     ChallengeEmailForm,
     {
       strings,
@@ -2880,7 +3181,114 @@ function GateEmailForm({
       submit: controller.submit,
       onSent
     }
+  ) : null;
+  if (!parentCode) return form;
+  return /* @__PURE__ */ jsxs(Fragment, { children: [
+    /* @__PURE__ */ jsx4(KidParentCode, { parentCode, refresh: controller.refreshParentCode }),
+    form ? /* @__PURE__ */ jsxs(Fragment, { children: [
+      /* @__PURE__ */ jsx4(OrDivider, {}),
+      form
+    ] }) : null
+  ] });
+}
+var QR_QUIET_ZONE = 4;
+function QrCode({ url, label }) {
+  const modules = qrModules(url);
+  const size = modules.length + QR_QUIET_ZONE * 2;
+  let d = "";
+  modules.forEach(
+    (row, y) => row.forEach((dark, x) => {
+      if (dark) d += `M${x + QR_QUIET_ZONE} ${y + QR_QUIET_ZONE}h1v1h-1z`;
+    })
   );
+  return /* @__PURE__ */ jsxs(
+    "svg",
+    {
+      role: "img",
+      "aria-label": label,
+      viewBox: `0 0 ${size} ${size}`,
+      width: 192,
+      height: 192,
+      shapeRendering: "crispEdges",
+      style: { alignSelf: "center" },
+      children: [
+        /* @__PURE__ */ jsx4("rect", { width: size, height: size, fill: "#fff" }),
+        /* @__PURE__ */ jsx4("path", { d, fill: "#000" })
+      ]
+    }
+  );
+}
+var VISUALLY_HIDDEN = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  overflow: "hidden",
+  clip: "rect(0 0 0 0)",
+  whiteSpace: "nowrap"
+};
+var OR_LINE = { flex: 1, height: 1, background: "var(--kid-color-border)" };
+function OrDivider() {
+  const t = useKidStrings().askAnAdult;
+  const el = useEl();
+  return /* @__PURE__ */ jsxs("div", { style: { display: "flex", alignItems: "center", gap: 12, fontFamily: "var(--kid-font-family)" }, children: [
+    /* @__PURE__ */ jsx4("span", { style: OR_LINE }),
+    /* @__PURE__ */ jsx4("span", { ...el("muted"), children: t.or }),
+    /* @__PURE__ */ jsx4("span", { style: OR_LINE })
+  ] });
+}
+function KidParentCode({ parentCode, refresh }) {
+  const t = useKidStrings().askAnAdult;
+  const el = useEl();
+  const expired = useParentCodeExpired(parentCode);
+  const [busy, setBusy] = useState3(false);
+  const [failed, setFailed] = useState3(false);
+  const [focusCode, setFocusCode] = useState3(false);
+  const buttonRef = useRef4(null);
+  const codeRef = useRef4(null);
+  const showExpired = expired || busy;
+  useEffect5(() => {
+    if (!focusCode || showExpired) return;
+    setFocusCode(false);
+    codeRef.current?.focus();
+  }, [focusCode, showExpired]);
+  async function getNewCode() {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    const res = await refresh().catch(() => ({ ok: false }));
+    if (res.ok && document.activeElement === buttonRef.current) setFocusCode(true);
+    setFailed(!res.ok);
+    setBusy(false);
+  }
+  return /* @__PURE__ */ jsxs("div", { ...el("card", "askAnAdult"), children: [
+    /* @__PURE__ */ jsx4("p", { ...el("title"), children: t.codeTitle }),
+    showExpired ? /* @__PURE__ */ jsxs(Fragment, { children: [
+      /* @__PURE__ */ jsx4("p", { ...el("muted"), children: t.codeExpiredDescription }),
+      /* @__PURE__ */ jsx4(
+        "button",
+        {
+          ...el("button"),
+          ref: buttonRef,
+          type: "button",
+          "aria-disabled": busy || void 0,
+          onClick: () => void getNewCode(),
+          children: busy ? t.refreshingCode : t.refreshCode
+        }
+      ),
+      failed ? /* @__PURE__ */ jsx4("p", { role: "alert", ...el("danger"), children: t.refreshCodeError }) : null
+    ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+      /* @__PURE__ */ jsx4("p", { ...el("muted"), children: t.codeDescription }),
+      /* @__PURE__ */ jsx4(QrCode, { url: parentCode.url, label: t.qrCodeScreenReaderLabel }),
+      /* @__PURE__ */ jsx4("p", { ...el("muted"), children: format(t.codeWebsite, { website: parentCode.website }) })
+    ] }),
+    /* @__PURE__ */ jsx4("div", { "aria-live": "polite", children: showExpired ? null : /* @__PURE__ */ jsxs("p", { ...el("parentCode"), ref: codeRef, tabIndex: -1, children: [
+      /* @__PURE__ */ jsxs("span", { style: VISUALLY_HIDDEN, children: [
+        t.codeLabel,
+        ": "
+      ] }),
+      /* @__PURE__ */ jsx4("span", { translate: "no", children: parentCode.code })
+    ] }) })
+  ] });
 }
 function KidAskAnAdult({ onSent } = {}) {
   const t = useKidStrings().askAnAdult;
@@ -2917,7 +3325,7 @@ function KidSessionVerifyAge({
     pass: KidSessionVerifyAgePass,
     error: KidSessionVerifyAgeError
   });
-  useEffect4(() => {
+  useEffect5(() => {
     controller?.start();
   }, [controller]);
   if (!controller || !state) return null;
@@ -2980,7 +3388,10 @@ function KidAgeGate({ children }) {
     case "running":
       return /* @__PURE__ */ jsx5(Capture, {});
     case "pending":
-      return /* @__PURE__ */ jsx5(Fragment2, { children: slots.pending ?? null });
+      return /* @__PURE__ */ jsxs2(Fragment2, { children: [
+        /* @__PURE__ */ jsx5(KidAskAnAdult, {}),
+        slots.pending ?? null
+      ] });
     case "prohibited":
       return /* @__PURE__ */ jsx5(Fragment2, { children: slots.prohibited ?? null });
     case "fail":
@@ -2993,8 +3404,12 @@ function KidAgeGate({ children }) {
 }
 
 // src/react/settings.tsx
-import { useEffect as useEffect5, useRef as useRef4, useState as useState3 } from "react";
+import { useEffect as useEffect6, useRef as useRef5, useState as useState4 } from "react";
 import { Fragment as Fragment3, jsx as jsx6, jsxs as jsxs3 } from "react/jsx-runtime";
+function isGrownupAsk(challenge, permissions) {
+  if (challenge.challengeKind) return challenge.challengeKind === "parentalConsent";
+  return challenge.permissions.length > 0 && challenge.permissions.every((name) => permissions.some((p) => p.name === name && p.managedBy === "GUARDIAN"));
+}
 function usePermissionName(name) {
   return useKidStrings().permissions[name]?.name ?? name;
 }
@@ -3008,8 +3423,8 @@ function PlayerRow({ permission }) {
   const t = useKidStrings().settings;
   const el = useEl();
   const { change } = useKidPermissionSettings();
-  const [busy, setBusy] = useState3(false);
-  const [failed, setFailed] = useState3(false);
+  const [busy, setBusy] = useState4(false);
+  const [failed, setFailed] = useState4(false);
   const name = format(t.enabledLabel, { permission: usePermissionName(permission.name) });
   async function toggle(enabled) {
     setBusy(true);
@@ -3049,9 +3464,9 @@ function VerifyAgeRow({ permission, disabled }) {
   const t = strings.settings;
   const el = useEl();
   const { upgrade, challenge } = useKidPermissionSettings();
-  const [step, setStep] = useState3("verify");
-  const [failedCode, setFailedCode] = useState3();
-  const email = useRef4("");
+  const [step, setStep] = useState4("verify");
+  const [failedCode, setFailedCode] = useState4();
+  const email = useRef5("");
   const name = format(t.enabledLabel, { permission: usePermissionName(permission.name) });
   const mine = challenge.challengeKind === "ageAssurance" && challenge.permissions.includes(permission.name);
   const checkFailed = mine && challenge.status === "fail" && !failedCode;
@@ -3132,20 +3547,20 @@ function KidPermissionSettings() {
   const t = strings.settings;
   const el = useEl();
   const { permissions, isLoaded, error, hasApproverEmail, upgrade, challenge } = useKidPermissionSettings();
-  const [staged, setStaged] = useState3([]);
-  const [approverEmail, setApproverEmail] = useState3("");
-  const [failedCode, setFailedCode] = useState3();
-  const [asking, setAsking] = useState3(false);
-  const [askFailed, setAskFailed] = useState3(false);
+  const refreshParentCode = useSettingsController().refreshParentCode;
+  const [staged, setStaged] = useState4([]);
+  const [approverEmail, setApproverEmail] = useState4("");
+  const codeEmail = useRef5("");
+  const { askEmailed, askError } = useSettingsState();
+  const [asking, setAsking] = useState4(false);
+  const askingNow = useRef5(false);
+  const grownupAsk = isGrownupAsk(challenge, permissions);
   const failed = challenge.status === "error" || challenge.status === "fail";
-  useEffect5(() => {
-    if (failed && challenge.challengeKind === "parentalConsent")
-      setStaged((s) => s.length > 0 ? s : challenge.permissions);
-  }, [failed, challenge.challengeKind, challenge.permissions]);
-  useEffect5(() => {
-    if (challenge.status !== "error") setAskFailed(false);
-  }, [challenge.status, askFailed]);
-  useEffect5(() => {
+  const restage = challenge.status === "error" && grownupAsk || challenge.status === "fail" && challenge.challengeKind === "parentalConsent";
+  useEffect6(() => {
+    if (restage) setStaged((s) => s.length > 0 ? s : challenge.permissions);
+  }, [restage, challenge.permissions]);
+  useEffect6(() => {
     setStaged((s) => {
       const off = s.filter((name) => !permissions.some((p) => p.name === name && p.enabled));
       return off.length === s.length ? s : off;
@@ -3160,24 +3575,22 @@ function KidPermissionSettings() {
   const isAdded = (name) => inFlight ? challenge.permissions.includes(name) : staged.includes(name);
   const toggle = (name) => setStaged((s) => s.includes(name) ? s.filter((n) => n !== name) : [...s, name]);
   const needsEmail = !hasApproverEmail && !inFlight;
+  const waiting = challenge.status === "pending" && challenge.challengeKind !== "ageAssurance";
+  const retryEmail = waiting && challenge.parentCode !== null && hasApproverEmail && !askEmailed;
   async function ask(e) {
     e.preventDefault();
-    if (toAsk.length === 0) return;
-    const names = toAsk;
+    const names = retryEmail ? challenge.permissions : toAsk;
+    if (names.length === 0 || askingNow.current) return;
+    askingNow.current = true;
     setStaged([]);
     setAsking(true);
-    const res = await upgrade(names, hasApproverEmail ? void 0 : approverEmail);
+    await upgrade(names, hasApproverEmail || !approverEmail ? void 0 : approverEmail);
+    askingNow.current = false;
     setAsking(false);
-    setFailedCode(res.ok ? void 0 : res.error?.code);
-    if (!res.ok) {
-      setStaged(names);
-      setAskFailed(true);
-    }
   }
-  const waiting = challenge.status === "pending" && challenge.challengeKind !== "ageAssurance";
-  const grownupFailed = (askFailed || failed && challenge.challengeKind === "parentalConsent" || challenge.status === "fail" && challenge.challengeKind === null) && !challenge.permissions.every(isOn);
+  const grownupFailed = (grownupAsk || challenge.status === "fail" && challenge.challengeKind === null) && (failed || askError !== null) && !challenge.permissions.every(isOn);
   const declined = grownupFailed && challenge.status === "fail";
-  const ctaLabel = asking ? t.asking : waiting ? t.waiting : t.askGrownup;
+  const ctaLabel = asking ? t.asking : waiting && !retryEmail ? t.waiting : t.askGrownup;
   return /* @__PURE__ */ jsxs3(Fragment3, { children: [
     permissions.filter((p) => p.managedBy !== "PROHIBITED").map(
       (p) => p.managedBy === "GUARDIAN" ? /* @__PURE__ */ jsx6(
@@ -3204,14 +3617,31 @@ function KidPermissionSettings() {
             autoComplete: "email",
             placeholder: strings.askAnAdult.emailPlaceholder,
             value: approverEmail,
-            onChange: (e) => setApproverEmail(e.target.value),
-            required: true
+            onChange: (e) => setApproverEmail(e.target.value)
           }
         )
       ] }) : null,
-      /* @__PURE__ */ jsx6("button", { ...el("button"), type: "submit", disabled: inFlight || needsEmail && !approverEmail, children: ctaLabel })
+      /* @__PURE__ */ jsx6("button", { ...el("button"), type: "submit", disabled: inFlight && !retryEmail || asking, children: ctaLabel })
     ] }) : null,
-    grownupFailed ? /* @__PURE__ */ jsx6("p", { role: "alert", ...el("danger"), children: declined ? t.grownupDeclined : hasApproverEmail ? t.error : failedCode === "invalid_request" ? strings.askAnAdult.invalidEmail : strings.askAnAdult.error }) : null
+    waiting && challenge.parentCode ? (
+      // Keyed by request, so a code card's own refresh result never lands on a newer request's card.
+      /* @__PURE__ */ jsx6(KidParentCode, { parentCode: challenge.parentCode, refresh: refreshParentCode }, challenge.challengeId)
+    ) : null,
+    waiting && challenge.parentCode && !hasApproverEmail && !askEmailed ? /* @__PURE__ */ jsxs3(Fragment3, { children: [
+      /* @__PURE__ */ jsx6(OrDivider, {}),
+      /* @__PURE__ */ jsx6(
+        ChallengeEmailForm,
+        {
+          strings: strings.askAnAdult,
+          id: "kid-settings-code-email",
+          name: "askAnAdult",
+          setEmail: (value) => codeEmail.current = value,
+          submit: () => upgrade(challenge.permissions, codeEmail.current)
+        },
+        challenge.challengeId
+      )
+    ] }) : null,
+    grownupFailed ? /* @__PURE__ */ jsx6("p", { role: "alert", ...el("danger"), children: declined ? t.grownupDeclined : hasApproverEmail ? t.error : askError?.code === "invalid_request" ? strings.askAnAdult.invalidEmail : strings.askAnAdult.error }) : null
   ] });
 }
 function KidSettings() {
@@ -3224,7 +3654,7 @@ function KidSettings() {
 }
 
 // src/version.ts
-var SDK_VERSION = "1.0.1";
+var SDK_VERSION = "1.1.0";
 export {
   DEFAULT_STRINGS,
   JURISDICTIONS,

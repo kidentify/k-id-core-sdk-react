@@ -11,6 +11,7 @@ export type {
   DeclareInput,
   ElementName,
   KidStatus,
+  ParentCode,
   Permission,
   RawChallengeStatus,
   Requirements,
